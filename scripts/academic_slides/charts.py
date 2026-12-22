@@ -83,6 +83,74 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+def chart_spec_from_file(path: str | os.PathLike[str], page: int | None = None) -> dict[str, Any] | None:
+    """Create a chart specification only from an explicit data file.
+
+    This is used by the automatic planner when the case provides CSV/TSV/JSON/XLSX
+    data. It does not read values from any bitmap figure.
+    """
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        header, body = _load_table(p)
+    except Exception:
+        return None
+    if not header or not body:
+        return None
+    x_col = header[0]
+    y_cols: list[str] = []
+    for h in header[1:]:
+        vals = [_to_float(r[header.index(h)]) for r in body[:40]]
+        if sum(v is not None for v in vals) >= max(2, len(vals) // 2):
+            y_cols.append(h)
+    if not y_cols:
+        return None
+    x_vals = [str(r[header.index(x_col)]) for r in body]
+    x_numeric = [_to_float(v) for v in x_vals]
+    use_numeric_x = all(v is not None for v in x_numeric)
+    chart_type = "line" if use_numeric_x else ("bar" if len(body) <= 12 else "line")
+    safe = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", p.stem).strip("_")[:40] or "data"
+    return {
+        "id": f"chart-{safe}",
+        "kind": "chart",
+        "label": f"Data chart: {p.stem}",
+        "caption": f"Redrawn from explicit data file {p.name}: {x_col} vs {', '.join(y_cols)} ({len(body)} rows).",
+        "page": page,
+        "data_extracted": True,
+        "source_type": "redrawn_from_explicit_data_table",
+        "data_file": str(p).replace("\\", "/"),
+        "data_sha256": sha256_file(p),
+        "x": x_col,
+        "y": y_cols,
+        "chart_type": chart_type,
+        "rows": len(body),
+        "columns": header,
+        "note": "Chart redrawn only from the explicit data file; the source file hash and columns are recorded.",
+    }
+
+
+def ensure_chart_files(plan: dict[str, Any], work_dir: str | os.PathLike[str], logger: Any = None) -> list[dict[str, Any]]:
+    """Materialize chart PNGs for chart specs that carry an explicit data file."""
+    built: list[dict[str, Any]] = []
+    for slide in plan.get("slides") or []:
+        for fig in slide.get("figures") or []:
+            if fig.get("kind") != "chart" and fig.get("source_type") != "redrawn_from_explicit_data_table":
+                continue
+            data_file = fig.get("data_file") or fig.get("data_csv")
+            if not data_file or not Path(str(data_file)).exists():
+                continue
+            result = build_chart(fig, work_dir, logger=logger)
+            if not result:
+                continue
+            # Keep the semantic kind and explicit data binding; build_chart adds the PNG and hash.
+            result["kind"] = "chart"
+            result["chart_type"] = fig.get("chart_type") or result.get("chart_type")
+            fig.update(result)
+            built.append({"slide": slide.get("index"), "id": fig.get("id"), "data_file": fig.get("data_file")})
+    return built
+
+
 def build_chart(spec: dict[str, Any], work_dir: str | os.PathLike[str], logger: Any = None) -> dict[str, Any] | None:
     data_file = spec.get("data_file") or spec.get("data_csv") or spec.get("path")
     if not data_file or not Path(data_file).exists():

@@ -24,6 +24,15 @@ from .deck import (
 from .extract import extract_source
 from .inputs import discover_input
 from .plan import draft_plan, evidence_map, notes_markdown, validate_plan
+from .charts import ensure_chart_files
+from .quality import (
+    build_edit_log,
+    build_font_color_layout_mapping,
+    build_gain_summary,
+    build_page_audit,
+    build_template_rule_map,
+    build_verification,
+)
 from .render import check_deck, render_pptx
 from .template import inspect_template, summarize_template
 from .util import (
@@ -214,6 +223,7 @@ def _placeholder_paper(input_meta: dict[str, Any], task_text: str) -> dict[str, 
 
 def do_prepare(input_path: Path, work: Path, out: Path, logger: Logger, run_ocr: bool = False) -> dict[str, Any]:
     meta = discover_input(input_path)
+    write_result_skeleton(meta, out)
     write_json(work / "input_report.json", meta)
     logger.log("input_discovered", "Input files and requirements discovered", case_id=meta.get("case_id"), paper=meta.get("paper"), template=meta.get("template"), starting_deck=meta.get("starting_deck"))
 
@@ -240,6 +250,9 @@ def do_prepare(input_path: Path, work: Path, out: Path, logger: Logger, run_ocr:
 
     plan = draft_plan(paper, meta.get("requirements", {}), meta)
     plan["_path"] = str(work / "plan.json")
+    chart_builds = ensure_chart_files(plan, work, logger=logger)
+    if chart_builds:
+        logger.log("charts_built", "Explicit data files were bound to chart exhibits", charts=chart_builds)
     warnings = validate_plan(plan, paper, meta.get("requirements", {}))
     plan["_validation_warnings"] = warnings
     write_json(work / "plan.json", plan)
@@ -285,6 +298,13 @@ def do_build(
     plan = read_json(plan_path, {}) or {}
     if not plan:
         raise RuntimeError(f"Plan not found or invalid: {plan_path}")
+    ensure_chart_files(plan, work, logger=logger)
+    try:
+        # Persist the plan actually built so finalize/check/rollback use the same
+        # page content even when --plan pointed at a file outside <work>.
+        write_json(work / "plan.json", plan)
+    except Exception:
+        pass
     req = meta.get("requirements", {})
     plan_warnings = validate_plan(plan, paper, req)
 
@@ -469,6 +489,85 @@ def _target_names(meta: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def write_result_skeleton(meta: dict[str, Any], out: Path) -> Path:
+    """Write a valid partial result before the expensive build/render chain.
+
+    If the harness reaches its request/time budget mid-run, a contract-shaped
+    result.json still exists instead of leaving the output directory empty.
+    """
+    contract = meta.get("output_contract")
+    flat: dict[str, Any] = {}
+    if isinstance(contract, dict):
+        for k, v in contract.items():
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                flat[str(k)] = v
+    targets = _target_names(meta)
+    skeleton: dict[str, Any] = {
+        "schema_version": "academic-slides-result/2.0",
+        "skill": "academic-slides-evidence-first",
+        "skill_version": __version__,
+        "generated_at": now_iso(),
+        "case_id": meta.get("case_id"),
+        "input_id": meta.get("input_id"),
+        "status": "in_progress",
+        "output_contract": contract,
+        "primary_result": {
+            "editable_deck": None,
+            "pdf_export": None,
+            "previews_dir": None,
+            "preview_count": 0,
+            "evidence_map": None,
+            "speaker_notes": None,
+            "slide_count": 0,
+            "checks_passed": False,
+            "render_ok": False,
+        },
+        "slides": [],
+        "sources": [],
+        "uncertainty": ["Run in progress; this skeleton is replaced by finalize."],
+        "limitations": [],
+        "message": "In-progress skeleton; valid JSON is maintained even if the run stops early.",
+    }
+    for k, v in flat.items():
+        if k not in skeleton:
+            skeleton[k] = v
+    path = out / targets["result"]
+    write_json(path, skeleton)
+    if targets["result"] != "result.json":
+        copy_file(path, out / "result.json")
+    return path
+
+
+def mark_result_failed(meta: dict[str, Any], out: Path, error: str) -> None:
+    """Replace a skeleton with an honest failed result if an uncaught error occurs."""
+    try:
+        targets = _target_names(meta)
+        path = out / targets["result"]
+        data = read_json(path, {}) or {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("schema_version", "academic-slides-result/2.0")
+        data.setdefault("skill", "academic-slides-evidence-first")
+        data.setdefault("skill_version", __version__)
+        data.setdefault("case_id", meta.get("case_id"))
+        data.setdefault("input_id", meta.get("input_id"))
+        data.setdefault("output_contract", meta.get("output_contract"))
+        data["status"] = "failed"
+        data["status_label"] = "failed"
+        data["status_reasons"] = [str(error)[:2000]]
+        data["error"] = str(error)[:2000]
+        unc = list(data.get("uncertainty") or [])
+        msg = f"Run stopped with {type(error).__name__ if not isinstance(error, str) else 'error'}: {str(error)[:500]}"
+        if msg not in unc:
+            unc.append(msg)
+        data["uncertainty"] = unc
+        write_json(path, data)
+        if targets["result"] != "result.json":
+            copy_file(path, out / "result.json")
+    except Exception:
+        pass
+
+
 def finalize(
     input_path: Path,
     work: Path,
@@ -532,7 +631,7 @@ def finalize(
     elif not pdf_exists or not passed:
         status = "partial"
     else:
-        status = "success"
+        status = "complete"
 
     uncertainty = []
     for item in plan.get("uncertainty") or []:
@@ -576,31 +675,111 @@ def finalize(
             "checks_passed": v.get("checks_passed"),
         })
 
+    template_rule_map = build_template_rule_map(plan, profile, build_report)
+    page_audit = build_page_audit(plan, checks, render_report, profile, bool(meta.get("template_generated")))
+    font_color_layout_mapping = build_font_color_layout_mapping(profile)
+    verification = build_verification(checks)
+    edit_log = build_edit_log(idx.get("versions", []), len(plan.get("slides", [])))
+    gain = build_gain_summary(plan, paper, checks, render_report, idx.get("versions", []))
+    audit_by_slide = {int(a.get("slide") or 0): a for a in page_audit}
+    rule_by_slide = {int(r.get("slide") or 0): r for r in template_rule_map}
+
+    role_counts: dict[str, int] = {}
+    for s in plan.get("slides", []):
+        role = str(s.get("role") or "content")
+        role_counts[role] = role_counts.get(role, 0) + 1
+    page_plan_summary = " -> ".join(f"{k} x{v}" for k, v in role_counts.items())
+    notes_chars_total = sum(len(str(s.get("notes") or "")) for s in plan.get("slides", []))
+    evidence_per_slide = [len(s.get("evidence") or []) for s in plan.get("slides", [])]
+    target_slide_count = req.get("slide_count") or req.get("max_slides")
+    try:
+        target_slide_count_int = int(target_slide_count) if target_slide_count is not None else None
+    except Exception:
+        target_slide_count_int = None
+    slide_count_ok = True if target_slide_count_int is None else len(plan.get("slides", [])) <= target_slide_count_int
+    requirement_checks = [
+        {"id": "slide_count", "status": "pass" if slide_count_ok else "fail", "note": f"target={target_slide_count_int}, actual={len(plan.get('slides', []))}"},
+        {"id": "render_confirmed", "status": "pass" if isinstance(render_report, dict) and render_report.get("ok") else "fail", "note": "real PDF/PNG render checked"},
+        {"id": "evidence_every_slide", "status": "pass" if all(n > 0 for n in evidence_per_slide) else "warn", "note": f"{sum(1 for n in evidence_per_slide if n > 0)}/{len(evidence_per_slide)} slides carry evidence"},
+        {"id": "notes_every_slide", "status": "pass" if all(str(s.get("notes") or "").strip() for s in plan.get("slides", [])) else "warn", "note": "speaker notes supplied for every slide"},
+        {"id": "template_integrity", "status": "pass" if (checks.get("details", {}).get("template_integrity") or {}).get("master_layouts_unchanged", True) else "fail", "note": "master/layout/theme hashes checked"},
+        {"id": "six_element_page_audit", "status": "pass" if page_audit and all(a.get("overall") != "fail" for a in page_audit) else "warn", "note": f"{sum(1 for a in page_audit if a.get('overall') == 'pass')}/{len(page_audit)} pages pass all six elements"},
+    ]
+    requirement_status = "fail" if any(c.get("status") == "fail" for c in requirement_checks) else ("warn" if any(c.get("status") == "warn" for c in requirement_checks) else "pass")
+    requirements_enriched = dict(req or {})
+    requirements_enriched.update({
+        "status": requirement_status,
+        "slide_count_target": target_slide_count_int,
+        "checks": requirement_checks,
+    })
+    def _visual_summary(f: dict[str, Any]) -> dict[str, Any]:
+        kind = f.get("kind") or ("table" if f.get("data_csv") else "chart" if f.get("data_file") else "figure")
+        return {
+            "label": f.get("label"),
+            "page": f.get("page"),
+            "caption": f.get("caption"),
+            "kind": kind,
+            "path": f.get("crop_path") or f.get("data_file") or f.get("data_csv"),
+            "locator": f"p.{f.get('page')}" if f.get("page") else None,
+            "data_extracted": f.get("data_extracted"),
+            "source_type": f.get("source_type"),
+            "data_file": f.get("data_file"),
+            "data_sha256": f.get("data_sha256"),
+            "data_csv": f.get("data_csv"),
+        }
+
     slides_summary = []
     for s in plan.get("slides", []):
+        idx_slide = int(s.get("index") or 0)
+        audit = audit_by_slide.get(idx_slide, {})
+        rule = rule_by_slide.get(idx_slide, {})
+        variants = s.get("figures") or []
+        vsummaries = [_visual_summary(f) for f in variants]
         slides_summary.append({
             "index": s.get("index"),
+            "no": s.get("index"),
             "role": s.get("role"),
+            "layout": rule.get("template_layout"),
             "title": s.get("title"),
             "claim": s.get("claim"),
             "bullets": s.get("bullets", []),
             "evidence": s.get("evidence", []),
-            "figures": [
-                {"label": f.get("label"), "page": f.get("page"), "caption": f.get("caption"), "data_extracted": f.get("data_extracted"), "source_type": f.get("source_type")}
-                for f in (s.get("figures") or [])
-            ],
+            "figures": [v for v in vsummaries if v.get("kind") == "figure"],
+            "tables": [v for v in vsummaries if v.get("kind") == "table"],
+            "charts": [v for v in vsummaries if v.get("kind") == "chart"],
+            "visuals": vsummaries,
+            "exhibits": vsummaries,
             "notes": s.get("notes"),
             "uncertainty": s.get("uncertainty", []),
+            "template_rule": rule,
+            "page_audit_overall": audit.get("overall"),
+            "verification_status": audit.get("overall"),
+            "evidence_status": "pass" if s.get("evidence") else "warn",
+            "acceptance": {
+                "mainline": audit.get("mainline"),
+                "page_structure": audit.get("page_structure"),
+                "chart_reference": audit.get("chart_reference"),
+                "explanation_logic": audit.get("explanation_logic"),
+                "template_constraint": audit.get("template_constraint"),
+                "export_render": audit.get("export_render"),
+                "main_line": audit.get("main_line"),
+                "visual_citations": audit.get("visual_citations"),
+                "speaking_logic": audit.get("speaking_logic"),
+                "template_constraints": audit.get("template_constraints"),
+                "export_rendering": audit.get("export_rendering"),
+            },
         })
 
     result: dict[str, Any] = {
-        "schema_version": "academic-slides-result/1.0",
+        "schema_version": "academic-slides-result/2.0",
         "skill": "academic-slides-evidence-first",
         "skill_version": __version__,
         "generated_at": now_iso(),
         "case_id": meta.get("case_id"),
         "input_id": meta.get("input_id"),
         "status": status,
+        "status_label": status,
+        "status_reasons": list(checks.get("errors") or []) if status != "complete" else [],
         "primary_result": {
             "editable_deck": str((out / targets["deck"]).resolve()).replace("\\", "/"),
             "pdf_export": str((out / targets["pdf"]).resolve()).replace("\\", "/") if pdf_exists else None,
@@ -613,7 +792,53 @@ def finalize(
             "render_ok": render_report.get("ok") if isinstance(render_report, dict) else None,
         },
         "output_contract": contract,
-        "requirements": req,
+        "requirements": requirements_enriched,
+        "rendered_preview": str((out / targets["pdf"]).resolve()).replace("\\", "/") if pdf_exists else None,
+        "page_gold_standard": {
+            "path": str((out / "page_gold_standard.json").resolve()).replace("\\", "/"),
+            "slides": page_audit,
+        },
+        "consistency_scan": {
+            "status": "fail" if checks.get("errors") else ("warn" if checks.get("warnings") else "pass"),
+            "slide_count": len(plan.get("slides", [])),
+            "findings": list(checks.get("warnings") or [])[:30],
+            "summary": {"errors": len(checks.get("errors") or []), "warnings": len(checks.get("warnings") or [])},
+        },
+        "source_coverage": {
+            "paper_pages": paper.get("page_count"),
+            "source_paragraphs": len(paper.get("paragraphs") or []),
+            "source_figures": len(paper.get("figures") or []),
+            "source_tables": len(paper.get("tables") or []),
+            "slides_with_evidence": sum(1 for n in evidence_per_slide if n > 0),
+        },
+        "deck": {
+            "file": targets["deck"],
+            "slides": len(plan.get("slides", [])),
+            "builder": "python-pptx",
+            "page_plan_summary": page_plan_summary,
+            "versions": [v.get("version") for v in idx.get("versions", [])],
+        },
+        "constraint_audit": {
+            "slide_count": {"target": target_slide_count_int, "actual": len(plan.get("slides", [])), "status": "pass" if slide_count_ok else "fail"},
+            "render_confirmed": bool((render_report or {}).get("ok")),
+            "evidence_every_slide": all(n > 0 for n in evidence_per_slide),
+            "notes_every_slide": all(str(s.get("notes") or "").strip() for s in plan.get("slides", [])),
+            "template_integrity": bool((checks.get("details", {}).get("template_integrity") or {}).get("master_layouts_unchanged", True)),
+            "six_element_page_audit": bool(page_audit) and all(a.get("overall") != "fail" for a in page_audit),
+        },
+        "coverage": {
+            "slides": len(plan.get("slides", [])),
+            "slides_total": len(plan.get("slides", [])),
+            "slides_with_evidence": sum(1 for n in evidence_per_slide if n > 0),
+            "slides_with_notes": sum(1 for s in plan.get("slides", []) if str(s.get("notes") or "").strip()),
+            "slides_with_visuals": sum(1 for s in plan.get("slides", []) if s.get("figures")),
+            "six_element_pages_pass": sum(1 for a in page_audit if a.get("overall") == "pass"),
+            "evidence_total": sum(evidence_per_slide),
+            "evidence_min_per_slide": min(evidence_per_slide) if evidence_per_slide else 0,
+            "notes_chars": notes_chars_total,
+            "exhibits": sum(len(s.get("figures") or []) for s in plan.get("slides", [])),
+            "role_counts": role_counts,
+        },
         "slides": slides_summary,
         "evidence_map": {
             "path": str((out / targets["evidence"]).resolve()).replace("\\", "/"),
@@ -623,10 +848,19 @@ def finalize(
         "sources": sources,
         "template": summarize_template(profile) if profile else None,
         "template_generated": bool(meta.get("template_generated")),
+        "template_rule_map": template_rule_map,
+        "font_color_layout_mapping": font_color_layout_mapping,
+        "page_audit": page_audit,
+        "verification": verification,
         "render": {
             "ok": render_report.get("ok") if isinstance(render_report, dict) else None,
+            "status": (
+                "ok" if isinstance(render_report, dict) and render_report.get("ok")
+                else ("no_renderer" if not isinstance(render_report, dict) else "pdf_only_no_png")
+            ),
             "pdf": render_report.get("pdf") if isinstance(render_report, dict) else None,
             "pages": render_report.get("pages") if isinstance(render_report, dict) else None,
+            "page_count_match": bool(isinstance(render_report, dict) and render_report.get("ok") and int(render_report.get("pages") or 0) == len(plan.get("slides", []))),
             "previews": render_report.get("previews") if isinstance(render_report, dict) else None,
             "fonts": render_report.get("fonts") if isinstance(render_report, dict) else None,
             "checks": render_report.get("checks") if isinstance(render_report, dict) else None,
@@ -639,6 +873,9 @@ def finalize(
         },
         "versions": idx.get("versions", []),
         "change_log": change_log,
+        "changelog": change_log,
+        "edit_log": edit_log,
+        "gain": gain,
         "uncertainty": uncertainty,
         "limitations": [
             "Numbers are checked for presence in the cited source evidence; this is not a re-execution of the paper's experiments.",
@@ -652,6 +889,19 @@ def finalize(
     for k, v in flat_contract.items():
         if k not in result:
             result[k] = v
+    contract_keys = list(contract.keys()) if isinstance(contract, dict) else []
+    contract_missing = [k for k in contract_keys if k not in result]
+    contract_null = [k for k in contract_keys if k in result and result.get(k) is None]
+    result["contract_coverage"] = {
+        "fields_total": len(contract_keys),
+        "fields_present": len(contract_keys) - len(contract_missing),
+        "total": len(contract_keys),
+        "filled": len(contract_keys) - len(contract_missing),
+        "null": len(contract_null),
+        "missing": contract_missing,
+        "note": "Original output_contract object is preserved; scalar contract keys are also mirrored at top level.",
+    }
+    result["contract_fields"] = contract_keys
 
     result_path = out / targets["result"]
     write_json(result_path, result)
@@ -659,6 +909,21 @@ def finalize(
         copy_file(result_path, out / "result.json")
     else:
         copy_file(result_path, out / "result.json")
+
+    # Debug surface kept separate from the compact result.
+    full_result = dict(result)
+    full_result["debug"] = {
+        "analysis": read_json(work / "analysis.json", {}) or {},
+        "build_report": build_report,
+        "render_report": render_report,
+        "checks": checks,
+        "version_index": idx,
+    }
+    write_json(out / "result_full.json", full_result)
+    write_json(out / "gain_report.json", gain)
+    write_json(out / "page_gold_standard.json", result["page_gold_standard"])
+    write_json(out / "consistency_scan.json", result["consistency_scan"])
+    write_json(out / "verification.json", verification)
 
     # Create aliases for any other declared required filenames by extension, but never invent content.
     for fname in req.get("required_files") or []:
@@ -685,6 +950,12 @@ def finalize(
 
 def do_run(input_path: Path, work: Path, out: Path, logger: Logger, mode: str = "auto", plan_path: Path | None = None) -> dict[str, Any]:
     logger.log("run_start", f"Skill {__version__} starting", input=str(input_path), work=str(work), output=str(out), mode=mode)
+    # Write a contract-shaped in-progress result before any heavy work. This is
+    # the budget guard: even an interrupted run leaves a valid result.json.
+    try:
+        write_result_skeleton(discover_input(input_path), out)
+    except Exception:
+        pass
     if plan_path is None or not plan_path.exists():
         prep = do_prepare(input_path, work, out, logger)
         plan_path = work / "plan.json"
@@ -771,7 +1042,11 @@ def do_edit(args: argparse.Namespace, input_path: Path, work: Path, out: Path, l
     meta = read_json(work / "input_report.json", {}) or {}
     checks = check_deck(deck, plan, paper, meta.get("requirements", {}), render_report=render_report, template_profile=read_json(profile_path, {}) or {}, build_report=build_report)
     write_json(work / "checks.json", checks)
-    ver = snapshot_version(work, label=f"edit_slide_{args.slide}", change_note=getattr(args, "reason", None) or f"Local edit of slide {args.slide}; other slides verified unchanged.", checks=checks, render_report=render_report, change_summary=edit_report["diff"])
+    edit_summary = dict(edit_report["diff"])
+    edit_summary["edited_slide"] = int(args.slide)
+    edit_summary["other_slides_unchanged"] = bool(edit_report["diff"].get("other_slides_unchanged"))
+    edit_summary["preserved_slides"] = [i for i in range(1, len(plan.get("slides") or []) + 1) if i != int(args.slide)]
+    ver = snapshot_version(work, label=f"edit_slide_{args.slide}", change_note=getattr(args, "reason", None) or f"Local edit of slide {args.slide}; other slides verified unchanged.", checks=checks, render_report=render_report, change_summary=edit_summary)
     result = finalize(input_path, work, out, logger)
     return {"edit": edit_report, "version": ver, "result": result}
 
@@ -919,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "run":
             res = do_run(input_path, work, out, logger, mode=args.mode, plan_path=Path(args.plan).resolve() if args.plan else None)
             print(json.dumps({"status": res["result"].get("status"), "version": res["version"].get("version"), "primary_result": res["result"].get("primary_result"), "warnings": res["result"].get("checks", {}).get("warnings", [])}, ensure_ascii=False, indent=2))
-            return 0 if res["result"].get("status") == "success" else 2
+            return 0 if res["result"].get("status") == "complete" else 2
         if cmd == "edit":
             res = do_edit(args, input_path, work, out, logger)
             print(json.dumps({"version": res["version"].get("version"), "slide": res["edit"].get("slide_index"), "other_slides_unchanged": res["edit"]["diff"].get("other_slides_unchanged"), "checks_passed": res["result"]["checks"].get("passed"), "errors": res["result"]["checks"].get("errors"), "warnings": res["result"]["checks"].get("warnings")}, ensure_ascii=False, indent=2))
@@ -937,6 +1212,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except Exception as exc:
         logger.log("error", f"{type(exc).__name__}: {exc}")
+        if cmd in {"run", "prepare", "build", "finalize"}:
+            try:
+                mark_result_failed(discover_input(input_path), out, f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
 

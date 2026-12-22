@@ -6,7 +6,8 @@
 
 | 状态 | 条件 | 应采取的后续动作 |
 | --- | --- | --- |
-| `success` | 可编辑 PPTX 存在、PDF 存在、`checks.passed=true` | 可直接提交；再人工浏览预览 |
+| `in_progress` | 已写结果骨架但尚未完成构建/检查 | 运行中状态；正常结束后会被 `complete`/`partial`/`failed` 替换 |
+| `complete` | 可编辑 PPTX 存在、PDF 存在、`checks.passed=true` | 可直接提交；再人工浏览预览 |
 | `partial` | PPTX 存在，但 PDF 缺失或 `checks.passed=false` | 查看 `checks.errors`/`warnings`、`run.log`；修正后重跑 `check`/`finalize` |
 | `failed` | PPTX 未生成 | 检查输入、依赖、渲染器；读取 `run.log` 与 stderr |
 

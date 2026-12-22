@@ -67,7 +67,7 @@ title → background → question → approach → methods → results → discu
 - 新增页使用选定 layout，继承母版背景、字体、配色、页脚；
 - 占位符几何为 0×0 时从母版对应占位符回填；
 - 标题与正文占位符重叠时，正文下移并在左栏保持宽度；
-- 图表页优先使用模板图片占位符；没有时，才把正文区分为左文右图；
+- 图表页优先使用模板图片占位符；没有时，才把正文区分为左文右图；两张 exhibit 时宽区域并排、窄区域上下排列；
 - 删除未使用的空占位符，但保留标题、正文、占位图片等被使用的槽位；
 - 保留模板 footer/date/slide number 占位符（如果模板使用）；证据页脚与页码作为独立文本框叠加，不修改母版。
 
@@ -96,7 +96,16 @@ title → background → question → approach → methods → results → discu
 6. **图片比例**：核对 PPTX 中图片宽高比与原文件；
 7. **渲染**：PDF 页数、逐页 PNG、空白页、文本/图片越界、字体可见性。越界按 `bbox` 与页面尺寸比较；空白页按文本字符数与图片数判断。
 
-所有检查结果写入 `checks.json`；`passed = not errors`。警告不阻塞 `success`，但写入 `result.json` 的 `uncertainty`。
+所有检查结果写入 `checks.json`；`passed = not errors`。警告不阻塞 `complete`，但写入 `result.json` 的 `uncertainty`。
+
+在原始 checks 之上，`quality.py` 生成供验收的结果层：
+
+- `page_audit`：逐页六要素（主线、页结构、图表引用、讲解逻辑、模板约束、导出渲染）及 `evidence_count`/`exhibit_count`/`native_table_count`/`notes_chars`/`number_mismatches`；`overall` 只有全部通过/无阻断时才为 `pass`；
+- `template_rule_map`：逐页实际 layout 名称/索引、placeholder 角色与几何、模板规则；
+- `font_color_layout_mapping`：模板主题/选中版式的字体、配色、字号映射，以及 `build_report` 的实际应用值；
+- `verification`：把 `checks.errors/warnings` 分成 `blocking` 与 `consultative` 两层；
+- `edit_log`：把版本记录中的局部编辑事件、被修改页、保持不变的页、来源保持结论汇总；
+- `gain`：同一运行内相对于“仅输入材料”的确定性结构代理（页数、要点数、证据数、exhibit 数、原生表、重绘图表、讲稿字符数、渲染检查）；字段 `kind="same_run_structural_proxy"`、`official=false`，并显式列出 `not_claimed`，不冒充官方基础 Agent 对照或平台得分。
 
 ## 7. 图表数据绑定
 
@@ -106,6 +115,9 @@ title → background → question → approach → methods → results → discu
 - JSON：支持 `rows`、`data` 或列对象；
 - XLSX：用 pandas 读取（可选依赖）；
 - 记录 `data_file`、`data_sha256`、列名、行数；
+- `plan["slides"][i]["figures"]` 支持原图、`kind="table"` 原生表和 `kind="chart"` 重绘图表；每个结果页最多放置 2 个 exhibit；
+- 原生表由 `data_csv` 逐单元格写入 PowerPoint table，保留表头/斑马纹/图注，行列上限与截断数记入 build report；
+- case 中显式提供的 CSV/TSV/JSON/XLSX 会在 `draft_plan` 自动生成 chart 候选并分配给结果页；没有显式数据文件时不会从位图读数；
 - 对位图图注中的数值不自动转成数据表，不声称“重绘”了原图；
 - `figure` 条目可包含 `data_extracted=false`、`source_type=original_pdf_crop`、`note`。
 

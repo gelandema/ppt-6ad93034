@@ -27,7 +27,7 @@ python3 /skills/weekly-skill/scripts/academic_slides.py run \
 ```json
 {
   "case_id": "example-minimal-5-slide",
-  "status": "success",
+  "status": "complete",
   "primary_result": {
     "editable_deck": "/app/output/minimal_example/slides.pptx",
     "pdf_export": "/app/output/minimal_example/slides.pdf",

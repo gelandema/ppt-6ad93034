@@ -18,6 +18,7 @@ from .util import (
     split_sentences,
     unique_preserve,
 )
+from .charts import chart_spec_from_file
 
 ROLE_LABELS = {
     "title": ("标题", "Title"),
@@ -343,6 +344,12 @@ def _role_title(role: str, lang: str, index: int, fig: dict[str, Any] | None = N
     }
     labels = zh if lang == "zh" else en
     if role == "results":
+        if fig and fig.get("kind") == "chart":
+            label = str(fig.get("label") or ("数据图" if lang == "zh" else "Data chart"))
+            y_cols = fig.get("y") or []
+            if y_cols:
+                return f"{label}（{', '.join(str(c) for c in y_cols[:2])}）" if lang == "zh" else f"{label} ({', '.join(str(c) for c in y_cols[:2])})"
+            return label
         if fig:
             cap = re.sub(r"^(?:Fig(?:ure)?\.?|Table|图|表)\s*[0-9A-Za-z]+\s*[.:：\-—|]?\s*", "", fig.get("caption", ""), flags=re.I)
             cap = re.sub(r"[（(][^）)]*[）)]", "", cap).strip()
@@ -385,6 +392,7 @@ def _notes_for_slide(slide: dict[str, Any], lang: str, audience: str | None, dur
             f"本页角色：{(ROLE_LABELS.get(slide.get('role'), ('', ''))[0])}。核心主张：{claim} "
             f"讲解顺序：先指出这一页要回答的问题，再讲 {btxt if btxt else '支撑主张的关键证据'}。"
             f"证据定位：{loc}。说明边界：页面数字与表述均来自原文报告，本次生成未重新计算实验或文献数据；"
+            f"如被追问数据口径，先说明本页数字直接引用原文、未做二次换算；更细的实验设置回到方法页，原文未报告的部分不要补写。"
             f"若听众追问方法细节，先回到方法页的对应设计，再指出原文未报告的部分。"
         )
     if slide.get("role") == "title":
@@ -401,7 +409,8 @@ def _notes_for_slide(slide: dict[str, Any], lang: str, audience: str | None, dur
         f"Slide role: {ROLE_LABELS.get(slide.get('role'), ('', 'Content'))[1]}. Main claim: {claim} "
         f"Walk through the question first, then the evidence: {btxt if btxt else 'the key reported finding'}. "
         f"Evidence anchor: {loc}. State the boundary explicitly: numbers and statements are reported in the source and were not recomputed in this run; "
-        f"if asked for details not reported in the source, point to the gap rather than filling it."
+        f"if asked for a finer data definition, point to the cited source page and do not add an unreported calculation. "
+        f"If asked for details not reported in the source, point to the gap rather than filling it."
     )
 
 
@@ -417,6 +426,16 @@ def _make_evidence(recs: list[dict[str, Any]], supports: str = "claim") -> list[
             "supports": supports,
         })
     return out
+
+
+def _visual_copy(fig: dict[str, Any]) -> dict[str, Any]:
+    """Copy a visual exhibit without dropping data-binding fields."""
+    fields = (
+        "id", "kind", "label", "caption", "page", "crop_path", "crop_px",
+        "data_extracted", "source_type", "note", "data_file", "data_sha256",
+        "data_csv", "rows", "columns", "x", "y", "chart_type",
+    )
+    return {k: fig.get(k) for k in fields if fig.get(k) is not None}
 
 
 def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -446,7 +465,12 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
     roles = _role_sequence(n)
     figures = list(paper.get("figures") or [])
     tables = list(paper.get("tables") or [])
-    visual_items = figures + tables
+    chart_specs = []
+    for data_file in input_meta.get("data_files") or []:
+        spec = chart_spec_from_file(data_file)
+        if spec:
+            chart_specs.append(spec)
+    visual_items = figures + tables + chart_specs
     fig_idx = 0
     result_idx = 0
 
@@ -501,57 +525,57 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
             continue
 
         if role == "background":
-            recs = _choose(by_tag["background"], 3, used, [])
-            if len(recs) < 3:
-                recs += _choose(by_tag["summary"], 3 - len(recs), used, [])
+            recs = _choose(by_tag["background"], 4, used, [])
+            if len(recs) < 4:
+                recs += _choose(by_tag["summary"], 4 - len(recs), used, [])
             role_title = _role_title(role, lang, pos)
         elif role == "question":
             # The gap must dominate the question slide; objective sentences only fill.
-            recs = _choose(by_tag["gap"], 2, used, [])
-            if len(recs) < 3:
-                recs += _choose(by_tag["objective"], 3 - len(recs), used, [])
+            recs = _choose(by_tag["gap"], 3, used, [])
+            if len(recs) < 4:
+                recs += _choose(by_tag["objective"], 4 - len(recs), used, [])
             role_title = _role_title(role, lang, pos)
         elif role == "approach":
-            recs = _choose(by_tag["objective"], 2, used, [])
-            if len(recs) < 3:
+            recs = _choose(by_tag["objective"], 3, used, [])
+            if len(recs) < 4:
                 summary_pool = [r for r in by_tag["summary"] if normalize_ws(r["text"]) != normalize_ws(title_claim_text)]
-                recs += _choose(summary_pool + by_tag["method"], 3 - len(recs), used, [])
+                recs += _choose(summary_pool + by_tag["method"], 4 - len(recs), used, [])
             role_title = _role_title(role, lang, pos)
         elif role == "methods":
-            recs = _choose(by_tag["method"], 3, used, [])
+            recs = _choose(by_tag["method"], 4, used, [])
             role_title = _role_title(role, lang, pos)
         elif role == "results":
             result_idx += 1
             result_pool = [r for r in by_tag["result"] if str(r.get("section", "")).lower() not in {"conclusion", "discussion"}]
-            recs = _choose(result_pool + by_tag["numeric"], 3, used, [])
+            recs = _choose(result_pool + by_tag["numeric"], 4, used, [])
             fig = None
             if fig_idx < len(visual_items):
                 fig = visual_items[fig_idx]
                 fig_idx += 1
             role_title = _role_title(role, lang, result_idx, fig)
         elif role == "discussion":
-            recs = _choose(by_tag["discussion"] + by_tag["conclusion"], 3, used, [])
+            recs = _choose(by_tag["discussion"] + by_tag["conclusion"], 4, used, [])
             role_title = _role_title(role, lang, pos)
         elif role == "limitations":
-            recs = _choose(by_tag["limitation"], 2, used, [])
+            recs = _choose(by_tag["limitation"], 3, used, [])
             if not recs:
-                recs = _choose(by_tag["gap"], 2, used, [])
+                recs = _choose(by_tag["gap"], 3, used, [])
                 slide["uncertainty"].append(
                     "The source does not explicitly list limitations; this slide states the reported scope and evidence boundary, not an author-claimed limitation."
                 )
             role_title = _role_title(role, lang, pos)
         elif role in {"conclusion", "takeaway"}:
             summary_pool = [r for r in by_tag["summary"] if normalize_ws(r["text"]) != normalize_ws(title_claim_text)]
-            recs = _choose(by_tag["conclusion"] + summary_pool, 2, used, [])
+            recs = _choose(by_tag["conclusion"] + summary_pool, 3, used, [])
             role_title = _role_title(role, lang, pos)
         else:
-            recs = _choose(all_ranked, 3, used, all_ranked)
+            recs = _choose(all_ranked, 4, used, all_ranked)
             role_title = _role_title(role, lang, pos)
         if role in {"background", "question", "methods", "limitations"}:
             recs = _source_order(recs)
 
         if not recs:
-            recs = _choose(all_ranked, 3, used, [])
+            recs = _choose(all_ranked, 4, used, [])
             slide["uncertainty"].append("Insufficient source sentences for this role; selected general sentences from the paper.")
         if not recs:
             # Absolutely no usable source prose: emit an honest placeholder, never invented facts.
@@ -590,8 +614,8 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
             if not bullet_text or low in seen_text:
                 return False
             nums = set(extract_number_tokens(rec["text"]))
-            if nums and used_numbers and len(nums & used_numbers) / len(nums) >= 0.75:
-                # Do not repeat the same numeric claim in both the claim bar and a bullet.
+            if nums and used_numbers and len(nums & used_numbers) == len(nums):
+                # Skip a bullet only when every numeric token merely repeats the claim.
                 return False
             bullets.append(bullet_text)
             seen_text.add(low)
@@ -608,25 +632,26 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
 
         for rec in [r for r in recs if r is not claim_rec][:3]:
             add_bullet(rec, len(bullets) + 1)
-        # If every candidate repeated the claim's numbers, pull one unused
-        # qualitative sentence from the same narrative role (never a wrong-role fallback).
-        if not bullets:
-            role_fallback = {
-                "background": by_tag["background"] + by_tag["summary"],
-                "question": by_tag["gap"] + by_tag["objective"],
-                "approach": by_tag["objective"],
-                "methods": by_tag["method"],
-                "results": [r for r in by_tag["result"] if str(r.get("section", "")).lower() not in {"conclusion", "discussion"}],
-                "discussion": by_tag["discussion"],
-                "limitations": by_tag["limitation"],
-                "conclusion": by_tag["conclusion"],
-                "takeaway": by_tag["conclusion"],
-            }.get(role, [])
+        # Fill content pages toward two source-grounded bullets when the same
+        # narrative role has unused material; never fall back to a wrong role.
+        role_fallback = {
+            "background": by_tag["background"] + by_tag["summary"],
+            "question": by_tag["gap"] + by_tag["objective"],
+            "approach": by_tag["objective"],
+            "methods": by_tag["method"],
+            "results": [r for r in by_tag["result"] if str(r.get("section", "")).lower() not in {"conclusion", "discussion"}],
+            "discussion": by_tag["discussion"],
+            "limitations": by_tag["limitation"],
+            "conclusion": by_tag["conclusion"],
+            "takeaway": by_tag["conclusion"],
+        }.get(role, [])
+        if role != "title" and len(bullets) < 2:
             for rec in role_fallback:
                 if rec["id"] in used:
                     continue
-                if add_bullet(rec, 1):
+                if add_bullet(rec, len(bullets) + 1):
                     used.add(rec["id"])
+                if len(bullets) >= 2:
                     break
         if not bullets and role != "limitations":
             # Never repeat the claim as a bullet. Add an explicit evidence boundary instead.
@@ -656,22 +681,9 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
                     "supports": "boundary",
                 })
 
-        # Attach one original visual (figure or table) to a results slide.
+        # Attach one visual (figure/table/chart) to a result slide.
         if role == "results" and fig:
-            fig_copy = {
-                "id": fig.get("id"),
-                "kind": fig.get("kind", "figure"),
-                "label": fig.get("label"),
-                "caption": fig.get("caption"),
-                "page": fig.get("page"),
-                "crop_path": fig.get("crop_path"),
-                "crop_px": fig.get("crop_px"),
-                "data_extracted": bool(fig.get("data_extracted")),
-                "source_type": fig.get("source_type", "original_pdf_crop"),
-                "note": fig.get("note", ""),
-                "data_csv": fig.get("data_csv"),
-            }
-            slide["figures"].append(fig_copy)
+            slide["figures"].append(_visual_copy(fig))
             slide["layout_hint"] = "figure"
             slide["evidence"].append({
                 "source": "paper",
@@ -681,28 +693,49 @@ def draft_plan(paper: dict[str, Any], requirements: dict[str, Any], input_meta: 
                 "quote": fig.get("caption", ""),
                 "supports": "figure caption",
             })
-            if not fig.get("crop_path"):
+            if fig.get("kind") in {"table", "chart"} and not fig.get("data_file") and not fig.get("data_csv"):
+                slide["uncertainty"].append(f"Visual {fig.get('label')} has no explicit data binding; it is cited as an original crop.")
+            elif not fig.get("crop_path") and not fig.get("data_file"):
                 slide["uncertainty"].append(f"Visual {fig.get('label')} has no rendered crop; no placeholder image was invented.")
 
         slide["notes"] = _notes_for_slide(slide, lang, requirements.get("audience"), requirements.get("duration_min"))
         slide["uncertainty"] = unique_preserve(slide.get("uncertainty", []) + ([] if slide["evidence"] else ["No source anchor for this slide."]))
         slides.append(slide)
 
-    # Optional extra visuals not used: attach remaining figures to result/conclusion slides if room.
+    # Put up to two exhibits on each non-title slide. Result pages fill first,
+    # then methods/approach/background, so source figures/tables/charts are not
+    # silently dropped just because there are more exhibits than result pages.
     if fig_idx < len(visual_items):
-        for slide in slides:
-            if fig_idx >= len(visual_items):
-                break
-            if slide["role"] == "results" and not slide.get("figures"):
+        role_priority = {
+            "results": 0,
+            "methods": 1,
+            "approach": 2,
+            "background": 3,
+            "discussion": 4,
+            "question": 5,
+            "limitations": 6,
+            "conclusion": 7,
+            "takeaway": 8,
+        }
+        candidates = sorted(
+            [s for s in slides if s.get("role") != "title"],
+            key=lambda s: role_priority.get(str(s.get("role") or ""), 99),
+        )
+        for slide in candidates:
+            while fig_idx < len(visual_items) and len(slide.get("figures") or []) < 2:
                 fig = visual_items[fig_idx]
                 fig_idx += 1
-                slide["figures"].append({
-                    "id": fig.get("id"), "kind": fig.get("kind", "figure"), "label": fig.get("label"),
-                    "caption": fig.get("caption"), "page": fig.get("page"), "crop_path": fig.get("crop_path"),
-                    "crop_px": fig.get("crop_px"), "data_extracted": bool(fig.get("data_extracted")),
-                    "source_type": fig.get("source_type", "original_pdf_crop"), "note": fig.get("note", ""),
+                before = len(slide.get("figures") or [])
+                slide["figures"].append(_visual_copy(fig))
+                slide["layout_hint"] = "figure" if before == 0 else "multi_figure"
+                slide["evidence"].append({
+                    "source": "paper",
+                    "page": fig.get("page"),
+                    "section": "figure/table caption",
+                    "anchor": fig.get("label"),
+                    "quote": fig.get("caption", ""),
+                    "supports": "additional exhibit",
                 })
-                slide["layout_hint"] = "figure"
 
     plan = {
         "schema_version": "academic-slides-plan/1.0",

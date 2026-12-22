@@ -79,7 +79,7 @@ rollback --version N
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 命令完成；对 `run`/`check`/`edit`/`rollback` 表示 `checks.passed=true` 且 `status=success` |
+| `0` | 命令完成；对 `run`/`check`/`edit`/`rollback` 表示 `checks.passed=true` 且 `status=complete` |
 | `1` | 未捕获异常（缺少文件、依赖缺失、无法保存等）；看 `work/run.log` 与 stderr |
 | `2` | 部分结果：已生成可打开产物，但 `checks.passed=false` 或 `status=partial`；查看 `checks.errors`/`warnings` |
 
@@ -134,6 +134,11 @@ rollback --version N
 
 ```text
 result.json                  # 必需；结构化结果
+result_full.json             # 调试面：含 build/render/checks/analysis 细节
+gain_report.json             # 与 result.gain 相同的独立聚合
+page_gold_standard.json      # 逐页验收/审计基准摘要
+consistency_scan.json        # 跨页一致性扫描摘要
+verification.json            # 阻断/咨询分层结果
 slides.pptx                  # 契约指定的可编辑演示稿（默认 deck.pptx）
 slides.pdf                   # 真实导出 PDF（默认 deck.pdf）
 previews/slide_01.png ...    # 逐页渲染预览
@@ -141,13 +146,15 @@ evidence_map.json            # 逐页证据映射
 speaker_notes.md             # 逐页讲稿/备注
 ```
 
+`do_run` 和 `do_prepare` 会先写一个 `status="in_progress"` 的合法骨架，再执行较重的构建/渲染；即使中途因预算中断，`result.json` 仍可解析。正常结束后骨架会被 `complete`/`partial`/`failed` 替换。
+
 `result.json` 关键字段：
 
 ```json
 {
-  "schema_version": "academic-slides-result/1.0",
+  "schema_version": "academic-slides-result/2.0",
   "case_id": "case-001",
-  "status": "success",
+  "status": "complete",
   "primary_result": {
     "editable_deck": "/app/output/slides.pptx",
     "pdf_export": "/app/output/slides.pdf",
@@ -162,23 +169,36 @@ speaker_notes.md             # 逐页讲稿/备注
   "output_contract": { "...": "与输入一致" },
   "slides": [
     {
-      "index": 1,
-      "role": "title",
+      "index": 5,
+      "role": "results",
       "title": "...",
       "claim": "...",
-      "bullets": [],
-      "evidence": [],
+      "bullets": ["..."],
+      "evidence": [{"page": 3, "quote": "...", "supports": "claim"}],
       "figures": [],
+      "exhibits": [
+        {"kind": "figure", "source_type": "original_pdf_crop", "data_extracted": false},
+        {"kind": "chart", "source_type": "redrawn_from_explicit_data_table", "data_file": "...csv", "data_sha256": "..."}
+      ],
+      "template_rule": {"slide": 5, "layout": "..."},
+      "page_audit_overall": "pass",
+      "acceptance": {"mainline": "pass", "page_structure": "pass", "chart_reference": "pass", "explanation_logic": "pass", "template_constraint": "pass", "export_render": "pass"},
       "notes": "...",
       "uncertainty": []
     }
   ],
+  "template_rule_map": [{"slide": 1, "layout": "Title Slide", "placeholders": []}],
+  "font_color_layout_mapping": {"theme": {}, "applied": {}},
+  "page_audit": [{"slide": 1, "overall": "pass"}],
+  "verification": {"blocking": [], "consultative": []},
   "sources": [{"role": "paper", "path": "...", "sha256": "..."}],
   "template": {"slide_width_in": 13.333, "chosen_layouts": {}},
   "render": {"ok": true, "pdf": "...", "pages": 8, "previews": []},
   "checks": {"passed": true, "errors": [], "warnings": []},
   "versions": [],
   "change_log": [],
+  "edit_log": {"available": false, "events": [], "edited_slides": [], "preserved_slides": []},
+  "gain": {"skill": {"pages": 8, "claims": 8, "bullets": 15, "evidence": 24, "exhibits": 1}, "delta": {}},
   "uncertainty": [],
   "limitations": []
 }
@@ -186,7 +206,8 @@ speaker_notes.md             # 逐页讲稿/备注
 
 `status` 判定：
 
-- `success`：PPTX 存在、PDF 存在、`checks.passed=true`；
+- `in_progress`：结果骨架已写入，构建尚未结束；
+- `complete`：PPTX 存在、PDF 存在、`checks.passed=true`；
 - `partial`：PPTX 存在，但 PDF 缺失或检查失败/有错误；
 - `failed`：PPTX 未生成。
 

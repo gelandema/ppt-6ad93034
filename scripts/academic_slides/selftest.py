@@ -246,10 +246,13 @@ def run_selftest(input_path: str | Path, work: str | Path, out: str | Path, logg
         edit_error = f"{type(exc).__name__}: {exc}"
 
     ok = bool(
-        result.get("status") == "success"
+        result.get("status") == "complete"
         and checks.get("passed")
         and slide_count == 8
         and preview_count == 8
+        and result.get("page_audit")
+        and result.get("template_rule_map")
+        and result.get("gain")
         and (st_out / "slides.pptx").exists()
         and (st_out / "slides.pdf").exists()
         and (st_out / "result.json").exists()
@@ -263,6 +266,9 @@ def run_selftest(input_path: str | Path, work: str | Path, out: str | Path, logg
         "edit_ok": edit_ok,
         "rollback_ok": rollback_ok,
         "edit_error": edit_error,
+        "audit_slides": len(result.get("page_audit") or []),
+        "template_rules": len(result.get("template_rule_map") or []),
+        "gain_delta": (result.get("gain") or {}).get("delta"),
         "errors": checks.get("errors", []),
         "warnings": checks.get("warnings", [])[:12],
         "outputs": {

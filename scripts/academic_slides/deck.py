@@ -676,6 +676,138 @@ def _content_box_from_body(body: Any | None, profile: dict[str, Any]) -> tuple[f
     return 0.62, 1.38, sw - 1.24, sh - 2.10
 
 
+def _add_native_table(
+    slide: Any,
+    fig: dict[str, Any],
+    box: tuple[float, float, float, float],
+    profile: dict[str, Any],
+    lang: str,
+) -> dict[str, Any] | None:
+    """Render an editable native PowerPoint table from extracted table data."""
+    data_csv = fig.get("data_csv")
+    if not data_csv or not Path(str(data_csv)).exists():
+        return None
+    try:
+        from .charts import _load_table
+        header, body = _load_table(Path(str(data_csv)))
+    except Exception:
+        return None
+    if not header:
+        return None
+    max_body = 6
+    max_cols = 6
+    rows = [header] + body
+    truncated_rows = max(0, len(rows) - (max_body + 1))
+    rows = rows[: max_body + 1]
+    total_cols = min(max(len(r) for r in rows), max_cols)
+    if total_cols < 1:
+        return None
+    table_rows = len(rows)
+    left, top, width, height = box
+    shape = slide.shapes.add_table(
+        table_rows, total_cols,
+        Inches(left), Inches(top), Inches(width), Inches(height),
+    )
+    table = shape.table
+    font_pt = max(7.5, min(11.0, float(profile.get("sizes", {}).get("body_pt") or 18) * 0.58))
+    header_fill = _rgb(profile.get("colors", {}).get("accent"))
+    text_color = _rgb(profile.get("colors", {}).get("text"), (34, 34, 34))
+    light_fill = _rgb("F2F5F9")
+    for r_idx in range(table_rows):
+        for c_idx in range(total_cols):
+            cell = table.cell(r_idx, c_idx)
+            value = rows[r_idx][c_idx] if c_idx < len(rows[r_idx]) else ""
+            cell.text = str(value)
+            try:
+                cell.margin_left = Inches(0.035)
+                cell.margin_right = Inches(0.035)
+                cell.margin_top = Inches(0.018)
+                cell.margin_bottom = Inches(0.018)
+            except Exception:
+                pass
+            if r_idx == 0:
+                try:
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = header_fill
+                except Exception:
+                    pass
+            elif r_idx % 2 == 0:
+                try:
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = light_fill
+                except Exception:
+                    pass
+            for para in cell.text_frame.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(font_pt)
+                    run.font.name = str(profile.get("fonts", {}).get("body") or "Calibri")
+                    if r_idx == 0:
+                        run.font.bold = True
+                        try:
+                            run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            run.font.color.rgb = text_color
+                        except Exception:
+                            pass
+    try:
+        col_w = width / max(1, total_cols)
+        for c_idx in range(total_cols):
+            table.columns[c_idx].width = Inches(col_w)
+    except Exception:
+        pass
+    return {
+        "placed": True,
+        "left": left,
+        "top": top,
+        "width": width,
+        "height": height,
+        "layout": "native_table",
+        "table_rows": table_rows,
+        "table_cols": total_cols,
+        "truncated_rows": truncated_rows,
+        "data_csv": str(data_csv),
+    }
+
+
+def _place_visual_in_box(
+    slide: Any,
+    fig: dict[str, Any],
+    box: tuple[float, float, float, float],
+    profile: dict[str, Any],
+    lang: str,
+    sh: float,
+) -> dict[str, Any] | None:
+    """Place one native table or picture plus its caption in a supplied box."""
+    left, top, width, height = box
+    caption = str(fig.get("caption") or fig.get("label") or "")
+    label = str(fig.get("label") or "")
+    if label and not re.match(r"^(?:Fig(?:ure)?|Table|图|表)", caption, re.I):
+        caption = f"{label}. {caption}"
+    if fig.get("kind") == "table" and fig.get("data_csv"):
+        caption_h = 0.30 if height >= 1.5 else 0.24
+        info = _add_native_table(
+            slide, fig,
+            (left, top, width, max(0.8, height - caption_h - 0.04)),
+            profile, lang,
+        )
+        if info:
+            _add_caption(slide, caption, left, min(sh - 0.72, top + height - caption_h), width, profile, lang)
+            return info
+        return None
+    image_path = fig.get("crop_path")
+    if not image_path or not Path(image_path).exists():
+        return None
+    info = _add_picture_fit(slide, image_path, (left, top, width, max(0.8, height - 0.34)))
+    if not info:
+        return None
+    cap_top = min(sh - 0.74, info["top"] + info["height"] + 0.04)
+    _add_caption(slide, caption, max(0.55, info["left"]), cap_top, min(profile["slide_width_in"] - max(0.55, info["left"]) - 0.55, max(2.0, info["width"])), profile, lang)
+    return info
+
+
 def _add_figure_to_slide(
     slide: Any,
     fig: dict[str, Any],
@@ -686,7 +818,8 @@ def _add_figure_to_slide(
 ) -> dict[str, Any]:
     sw, sh = profile["slide_width_in"], profile["slide_height_in"]
     image_path = fig.get("crop_path")
-    if not image_path or not Path(image_path).exists():
+    is_native_table = bool(fig.get("kind") == "table" and fig.get("data_csv") and Path(str(fig.get("data_csv"))).exists())
+    if not is_native_table and (not image_path or not Path(image_path).exists()):
         return {"placed": False, "reason": "figure crop missing"}
     caption = str(fig.get("caption") or fig.get("label") or "")
     label = str(fig.get("label") or "")
@@ -698,6 +831,8 @@ def _add_figure_to_slide(
     if picture_placeholder is not None:
         l, t, w, h = _shape_box(picture_placeholder, sw, sh)
         _delete_shape(picture_placeholder)
+        if is_native_table:
+            return _place_visual_in_box(slide, fig, (l, t, w, max(1.2, h)), profile, lang, sh) or {"placed": False, "reason": "native table could not be placed"}
         caption_h = 0.34 if h >= 1.8 else 0.28
         pic_info = _add_picture_fit(slide, image_path, (l, t, w, max(1.2, h - caption_h - 0.04)))
         if pic_info:
@@ -722,6 +857,9 @@ def _add_figure_to_slide(
     else:
         fig_box = (0.75, 1.35, sw - 1.5, sh - 2.35)
 
+    if is_native_table:
+        placed = _place_visual_in_box(slide, fig, fig_box, profile, lang, sh)
+        return placed if placed else {"placed": False, "reason": "native table could not be placed"}
     pic_info = _add_picture_fit(slide, image_path, fig_box)
     if not pic_info:
         return {"placed": False, "reason": "image could not be fitted"}
@@ -730,6 +868,42 @@ def _add_figure_to_slide(
     cap_width = min(sw - cap_left - 0.55, max(2.0, pic_info["width"]))
     _add_caption(slide, caption, cap_left, cap_top, cap_width, profile, lang)
     return {"placed": True, **pic_info, "layout": "body_plus_figure"}
+
+
+def _add_multi_visuals(
+    slide: Any,
+    figs: list[dict[str, Any]],
+    profile: dict[str, Any],
+    lang: str,
+    area: tuple[float, float, float, float],
+    page_no: int,
+    build_warnings: list[str],
+) -> list[dict[str, Any]]:
+    """Place up to two exhibits in stacked rows on the right/bottom area."""
+    sw, sh = profile["slide_width_in"], profile["slide_height_in"]
+    placed: list[dict[str, Any]] = []
+    n = min(2, len(figs))
+    gap = 0.16
+    if n == 2 and area[2] >= 5.0:
+        # Wide exhibit area: two columns use the page width and keep each caption readable.
+        col_w = (area[2] - gap) / 2
+        boxes = [
+            (area[0], area[1], col_w, area[3]),
+            (area[0] + col_w + gap, area[1], col_w, area[3]),
+        ]
+    else:
+        row_h = max(1.0, (area[3] - gap * (n - 1)) / max(1, n))
+        boxes = [
+            (area[0], area[1] + k * (row_h + gap), area[2], row_h)
+            for k in range(n)
+        ]
+    for k, fig in enumerate(figs[:n]):
+        info = _place_visual_in_box(slide, fig, boxes[k], profile, lang, sh)
+        if info:
+            placed.append(info)
+        else:
+            build_warnings.append(f"Slide {page_no}: exhibit {fig.get('label') or k + 1} could not be placed.")
+    return placed
 
 
 # ---------------------------------------------------------------------------
@@ -799,10 +973,36 @@ def _fill_slide(
     else:
         bullets = spec.get("bullets") or []
         figs = spec.get("figures") or []
-        fig = figs[0] if figs and figs[0].get("crop_path") and Path(figs[0]["crop_path"]).exists() else None
+
+        def _valid_visual(f: dict[str, Any]) -> bool:
+            if f.get("kind") == "table" and f.get("data_csv") and Path(str(f.get("data_csv"))).exists():
+                return True
+            cp = f.get("crop_path")
+            return bool(cp and Path(str(cp)).exists())
+
+        valid_figs = [f for f in figs if _valid_visual(f)]
+        fig = valid_figs[0] if valid_figs else None
+        multi_area = None
         if body is not None and bullets:
-            # If there is a figure, prefer a two-column fill; otherwise full width.
-            if fig:
+            # Two or more exhibits: reserve a right-hand exhibit column before filling text.
+            if len(valid_figs) >= 2:
+                bl, bt, bw, bh = _content_box_from_body(body, profile)
+                left_w = bw if bw <= 5.0 else max(3.0, bw * 0.38)
+                gap = 0.18
+                try:
+                    body.left = Inches(bl)
+                    body.top = Inches(bt)
+                    body.width = Inches(left_w)
+                    body.height = Inches(bh)
+                except Exception:
+                    pass
+                right_w = max(2.8, sw - (bl + left_w + gap) - 0.55)
+                multi_area = (bl + left_w + gap, bt, right_w, bh)
+                res = _fill_text_block(body, bullets, profile, prefix_bullets=not body.is_placeholder, base_pt=float(profile["sizes"].get("body_pt") or 18), min_pt=11.0)
+                info["body"] = res
+                if not res.get("fits"):
+                    build_warnings.append(f"Slide {page_no}: body text may be tight after fitting ({res.get('font_pt')} pt).")
+            elif fig:
                 # Fill the left side first; _add_figure_to_slide shrinks the placeholder.
                 res = _fill_text_block(body, bullets, profile, prefix_bullets=not body.is_placeholder, base_pt=float(profile["sizes"].get("body_pt") or 18), min_pt=11.0)
                 info["body"] = res
@@ -819,7 +1019,12 @@ def _fill_slide(
             if body is None and claim_h > 0:
                 t += claim_h + 0.10
                 h = max(1.0, h - claim_h - 0.10)
-            if fig:
+            if len(valid_figs) >= 2:
+                left_w = max(3.0, w * 0.38)
+                gap = 0.18
+                multi_area = (l + left_w + gap, t, max(2.4, w - left_w - gap), h)
+                w = left_w
+            elif fig:
                 w = max(2.6, w * 0.43)
             box = _add_textbox(slide, l, t, w, h, "", profile)
             res = _fill_text_block(box, bullets, profile, prefix_bullets=True, base_pt=float(profile["sizes"].get("body_pt") or 18), min_pt=12.0)
@@ -827,7 +1032,28 @@ def _fill_slide(
             if not res.get("fits"):
                 build_warnings.append(f"Slide {page_no}: generated text box may overflow at minimum font size.")
 
-        if fig:
+        if len(valid_figs) >= 2:
+            if multi_area is None:
+                if body is not None:
+                    bl, bt, bw, bh = _content_box_from_body(body, profile)
+                    left_w = bw if bw <= 5.0 else max(3.0, bw * 0.38)
+                    try:
+                        body.left = Inches(bl)
+                        body.top = Inches(bt)
+                        body.width = Inches(left_w)
+                        body.height = Inches(bh)
+                    except Exception:
+                        pass
+                    right_w = max(2.8, sw - (bl + left_w + 0.18) - 0.55)
+                    multi_area = (bl + left_w + 0.18, bt, right_w, bh)
+                else:
+                    l, t, w, h = _content_box_from_body(None, profile)
+                    if claim_h > 0:
+                        t += claim_h + 0.10
+                        h = max(1.0, h - claim_h - 0.10)
+                    multi_area = (l, t, w, h)
+            info["visuals"].extend(_add_multi_visuals(slide, valid_figs, profile, lang, multi_area, page_no, build_warnings))
+        elif fig:
             pic_ph = _find_picture_placeholder(slide, body=body, title=title_shape)
             vis = _add_figure_to_slide(slide, fig, profile, lang, body, pic_ph)
             info["visuals"].append(vis)
@@ -864,7 +1090,11 @@ def _choose_layout_for_slide(prs: Any, profile: dict[str, Any], spec: dict[str, 
     figs = spec.get("figures") or []
     if role == "title":
         idx = chosen.get("title")
-    elif figs and figs[0].get("crop_path") and Path(figs[0]["crop_path"]).exists():
+    elif figs and (
+        (figs[0].get("crop_path") and Path(figs[0]["crop_path"]).exists())
+        or (figs[0].get("kind") == "table" and figs[0].get("data_csv"))
+        or (figs[0].get("kind") == "chart" and figs[0].get("data_file"))
+    ):
         idx = chosen.get("figure")
         if idx is None:
             idx = chosen.get("content")
@@ -923,8 +1153,17 @@ def build_deck(
     total = len(plan.get("slides", []))
     slide_reports = []
     for i, spec in enumerate(plan.get("slides", []), start=1):
+        layout_idx = None
         if source_mode == "adapt_starting_deck":
             slide = prs.slides[i - 1]
+            try:
+                lname = slide.slide_layout.name
+                for _l in (base_profile or profile).get("layouts") or []:
+                    if _l.get("name") == lname:
+                        layout_idx = _l.get("index")
+                        break
+            except Exception:
+                pass
             # Remove old large content images (not small template logos/backgrounds).
             try:
                 area_slide = float(prs.slide_width) * float(prs.slide_height)
@@ -947,6 +1186,7 @@ def build_deck(
         info = _fill_slide(slide, spec, profile, plan.get("language", "zh"), i, total, warnings)
         info["slide"] = i
         info["role"] = spec.get("role")
+        info["layout_index"] = layout_idx
         slide_reports.append(info)
 
     prs.save(str(out_path))
