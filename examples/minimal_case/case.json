@@ -1,0 +1,20 @@
+{
+  "case_id": "example-minimal-5-slide",
+  "input_id": "example-minimal-5-slide",
+  "title": "Minimal example: evidence-anchored slides from a markdown paper",
+  "requirements": {
+    "slide_count": 5,
+    "audience": "group meeting",
+    "duration_min": 5,
+    "language": "en"
+  },
+  "output_contract": {
+    "editable_deck": "slides.pptx",
+    "pdf_export": "slides.pdf",
+    "evidence_map": "evidence_map.json",
+    "result_json": "result.json",
+    "speaker_notes": "speaker_notes.md",
+    "slide_count": 5
+  },
+  "paper": "paper.md"
+}
