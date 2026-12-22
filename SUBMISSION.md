@@ -67,4 +67,4 @@ python3 /skills/weekly-skill/scripts/academic_slides.py rollback \
 
 ## GitHub 公开作品链接
 
-见根目录 `GITHUB_URL.txt`；提交前已在未登录浏览器窗口核验仓库可公开访问。
+见根目录 `GITHUB_URL.txt`；提交前已用未携带 GitHub 认证的 HTTP 请求核验仓库页面返回 HTTP 200，并用 `gh repo view` 确认仓库可见性为 `PUBLIC`。
